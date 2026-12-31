@@ -356,6 +356,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
 @st.cache_resource
 def init_supabase() -> Client:
     url = st.secrets["SUPABASE_URL"]
@@ -456,6 +457,9 @@ def update_corpus_sentence(corpus_row: dict, new_tao: str, new_zh: str, editor: 
         find_bilingual_examples.clear()
         _spell_resources.clear()
         spell_check_word.clear()
+        # 雙向同步：若此語料句對應某詞的 pipipangayan，同步更新單字詳情
+        sync_corpus_to_pipipangayan(cid, new_tao.strip(), editor)
+        cleanup_orphan_word_details()
         return True, f"已更新語料庫句子 #{cid}（編輯者：{editor}）。"
     except Exception as e:
         return False, f"更新語料庫失敗：{e}"
@@ -667,6 +671,7 @@ def evaluate_sentence_policy(
 
     return True, weight, None
 
+
 def render_sentence_reaction_bar(
     sent_key: str,
     fb_id: int | str | None,
@@ -743,6 +748,7 @@ def render_sentence_reaction_bar(
     with c_status:
         if my_rx and my_rx.get("reaction") == "dislike":
             st.caption("已記錄您的倒讚（已隱藏此句於您的演算法推薦；原因僅保存於後台）。")
+
 
 @st.cache_data(ttl=300)
 def _load_all_raw_corpus_cached():
@@ -944,7 +950,7 @@ def login_user(username, password):
 try_auto_login_from_device()
 
 
-# --- 2.5 單字／片語詳情儲存與片語辨識 ---
+# --- 2.5 單字／片語詳情儲存、雙向同步與孤立清理 ---
 ETYMOLOGY_OPTIONS = ["固有詞", "新造詞", "音譯"]
 AI_ETYMOLOGY_OPTIONS = ["新造詞", "音譯"]
 PHRASE_ETYMOLOGY_OPTIONS = ["固有詞", "新造詞"]
@@ -979,6 +985,202 @@ def _save_word_details_store(store: dict) -> None:
         pass
     finally:
         _load_word_details_cached.clear()
+
+
+def format_pipipangayan_corpus_sentence(word: str, pipipangayan: str) -> str:
+    w = (word or "").strip()
+    p = (pipipangayan or "").strip()
+    return f"{w}：{p}" if p else ""
+
+
+def parse_pipipangayan_from_corpus_sentence(word: str, sentence: str) -> str:
+    s = (sentence or "").strip()
+    w = (word or "").strip()
+    if not s:
+        return ""
+    for sep in ("：", ":"):
+        if sep in s:
+            left, right = s.split(sep, 1)
+            if not w or normalize_word(left) == normalize_word(w):
+                return right.strip()
+    return s
+
+
+def sync_pipipangayan_to_corpus(
+    word_key: str,
+    pipipangayan: str,
+    editor: str,
+    existing_corpus_id=None,
+    explanation: str = "",
+) -> int | None:
+    """將單字詳情的達悟文解釋以「單字：解釋」同步至 corpus；回傳對應的 corpus id。"""
+    k = (word_key or "").strip().lower()
+    p = (pipipangayan or "").strip()
+    if not k or not p:
+        return existing_corpus_id
+
+    sentence = format_pipipangayan_corpus_sentence(k, p)
+    sample_row = {}
+    try:
+        rows = supabase.from_("corpus").select("*").limit(1).execute().data or []
+        if rows:
+            sample_row = rows[0]
+    except Exception:
+        sample_row = {}
+
+    tao_col = _detect_col_name(sample_row, CORPUS_TAO_COLS, "tao")
+    zh_col = _detect_col_name(sample_row, CORPUS_ZH_COLS, "zh")
+
+    try:
+        corpus_id = existing_corpus_id
+        if existing_corpus_id is not None:
+            upd = {tao_col: sentence}
+            if zh_col in sample_row and (explanation or "").strip():
+                upd[zh_col] = explanation.strip()
+            supabase.from_("corpus").update(upd).eq("id", int(existing_corpus_id)).execute()
+            corpus_id = int(existing_corpus_id)
+        else:
+            payload = {tao_col: sentence}
+            if "source" in sample_row:
+                payload["source"] = f"單字詳情 ({editor or '使用者'})"
+            if zh_col in sample_row and (explanation or "").strip():
+                payload[zh_col] = explanation.strip()
+            res = supabase.from_("corpus").insert(payload).execute().data or []
+            corpus_id = res[0].get("id") if res else None
+
+        load_all_raw_corpus.clear()
+        build_word_index.clear()
+        find_bilingual_examples.clear()
+        _spell_resources.clear()
+        spell_check_word.clear()
+        return corpus_id
+    except Exception:
+        return existing_corpus_id
+
+
+def sync_corpus_to_pipipangayan(corpus_id, new_tao: str, editor: str) -> None:
+    """當語料庫句子被編輯時，若該句對應某詞的 pipipangayan，同步更新單字詳情。"""
+    if corpus_id is None:
+        return
+    store = _load_word_details_store()
+    changed = False
+    for k, rec in store.items():
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("corpus_id")) == str(corpus_id):
+            rec["pipipangayan"] = parse_pipipangayan_from_corpus_sentence(k, new_tao)
+            rec["editor"] = editor
+            rec["updated_at"] = datetime.datetime.now().isoformat()
+            changed = True
+    if changed:
+        _save_word_details_store(store)
+
+
+def _get_all_variant_words() -> set[str]:
+    """回傳所有被登錄為異體字（或屬於異體字群組）的正規化詞彙集合。"""
+    variant_words: set[str] = set()
+
+    try:
+        for r in fetch_all_rows("word_variants", "word_a, word_b"):
+            a = normalize_word(r.get("word_a"))
+            b = normalize_word(r.get("word_b"))
+            if a and b and a != b:
+                variant_words.add(a)
+                variant_words.add(b)
+    except Exception:
+        pass
+
+    try:
+        vd = load_vote_data()
+        for grp in (vd.get("members") or {}).values():
+            if isinstance(grp, (list, tuple, set)) and len(grp) > 1:
+                for w in grp:
+                    nw = normalize_word(w)
+                    if nw:
+                        variant_words.add(nw)
+    except Exception:
+        pass
+
+    store = _load_word_details_cached()
+    for k, rec in store.items():
+        nk = normalize_word(k)
+        v_note = (rec or {}).get("variants_note") or ""
+        if v_note.strip():
+            tokens = [
+                normalize_word(t)
+                for t in re.split(r"[,，、/／\s]+", v_note.strip())
+                if normalize_word(t)
+            ]
+            others = [t for t in tokens if t != nk]
+            if others and nk:
+                variant_words.add(nk)
+                variant_words.update(others)
+
+    return variant_words
+
+
+def _count_word_examples(word_key: str) -> int:
+    """統計目標詞彙在目前語料庫與公開社群句子中的例句數。"""
+    q = normalize_word(word_key)
+    if not q:
+        return 0
+
+    parts = [p for p in q.split("_") if p]
+    seen_sentences: set[str] = set()
+
+    for it in load_all_raw_corpus():
+        tao = (it.get("tao") or "").strip()
+        if not tao:
+            continue
+        toks = {normalize_word(t) for t in tao.split()}
+        matched = (q in toks) or (len(parts) > 1 and all(p in toks for p in parts))
+        if matched:
+            seen_sentences.add(tao)
+
+    try:
+        for fb in fetch_all_rows("feedback", order=[("id", True)]):
+            if not is_public_feedback(fb):
+                continue
+            for tao_col in ("tao_text", "q_tao", "q_original"):
+                tao = (fb.get(tao_col) or "").strip()
+                if not tao:
+                    continue
+                toks = {normalize_word(t) for t in tao.split()}
+                matched = (q in toks) or (len(parts) > 1 and all(p in toks for p in parts))
+                if matched:
+                    seen_sentences.add(tao)
+    except Exception:
+        pass
+
+    return len(seen_sentences)
+
+
+def cleanup_orphan_word_details() -> list[str]:
+    """
+    除非為某字之異體字，否則例句數為 0 時，單字詳情自動刪除。
+    回傳被刪除的詞彙鍵值清單。
+    """
+    store = _load_word_details_store()
+    if not store:
+        return []
+
+    variant_set = _get_all_variant_words()
+    removed_keys: list[str] = []
+
+    for raw_key in list(store.keys()):
+        nk = normalize_word(raw_key)
+        if not nk:
+            continue
+        if nk in variant_set:
+            continue
+        if _count_word_examples(nk) == 0:
+            store.pop(raw_key, None)
+            removed_keys.append(raw_key)
+
+    if removed_keys:
+        _save_word_details_store(store)
+
+    return removed_keys
 
 
 def get_first_use_info(word_key: str, is_ai_red_word: bool = False) -> tuple[str, str]:
@@ -1030,8 +1232,18 @@ def get_word_detail_record(key: str, is_ai_red_word: bool = False) -> dict:
     raw_origin = (rec.get("origin_type") or "").strip()
     if (first_u == "AI 生成" or is_ai_red_word) and raw_origin == "固有詞":
         raw_origin = "新造詞"
+
+    pipipangayan_val = rec.get("pipipangayan", "")
+    corpus_id = rec.get("corpus_id")
+    if corpus_id is not None:
+        target_tag = f"Corpus ID #{corpus_id}"
+        for item in load_all_raw_corpus():
+            if item.get("id") == target_tag and (item.get("tao") or "").strip():
+                pipipangayan_val = parse_pipipangayan_from_corpus_sentence(k, item["tao"])
+                break
+
     return {
-        "pipipangayan": rec.get("pipipangayan", ""),
+        "pipipangayan": pipipangayan_val,
         "explanation": rec.get("explanation", ""),
         "origin_type": raw_origin if raw_origin else default_origin,
         "root_combo": rec.get("root_combo", ""),
@@ -1041,6 +1253,7 @@ def get_word_detail_record(key: str, is_ai_red_word: bool = False) -> dict:
         "updated_at": rec.get("updated_at", ""),
         "first_user": rec.get("first_user") or first_u,
         "first_date": rec.get("first_date") or first_d,
+        "corpus_id": corpus_id,
     }
 
 
@@ -1073,9 +1286,21 @@ def save_word_detail_record(
     if origin_type == "音譯" and not (loan_lang or "").strip():
         return False, "選擇「音譯」時，何種語言為必填欄位。"
 
+    clean_pipi = (pipipangayan or "").strip()
+    clean_expl = (explanation or "").strip()
+    corpus_id = cur.get("corpus_id")
+    if clean_pipi:
+        corpus_id = sync_pipipangayan_to_corpus(
+            word_key=k,
+            pipipangayan=clean_pipi,
+            editor=editor,
+            existing_corpus_id=corpus_id,
+            explanation=clean_expl,
+        )
+
     store[k] = {
-        "pipipangayan": (pipipangayan or "").strip(),
-        "explanation": (explanation or "").strip(),
+        "pipipangayan": clean_pipi,
+        "explanation": clean_expl,
         "origin_type": origin_type,
         "root_combo": (root_combo or "").strip(),
         "loan_lang": (loan_lang or "").strip(),
@@ -1084,6 +1309,7 @@ def save_word_detail_record(
         "updated_at": datetime.datetime.now().isoformat(),
         "first_user": effective_first_user,
         "first_date": cur.get("first_date") or first_date or fd,
+        "corpus_id": corpus_id,
     }
     _save_word_details_store(store)
     return True, "已儲存單字詳情！"
@@ -1132,9 +1358,21 @@ def register_phrase_with_details(
     detail_store = _load_word_details_store()
     merged_key = "_".join(key.split())
     now_d = datetime.date.today().isoformat()
+    clean_pipi = (pipipangayan or "").strip()
+    clean_expl = (explanation or "").strip()
+    corpus_id = (detail_store.get(merged_key) or {}).get("corpus_id")
+    if clean_pipi:
+        corpus_id = sync_pipipangayan_to_corpus(
+            word_key=merged_key,
+            pipipangayan=clean_pipi,
+            editor=editor,
+            existing_corpus_id=corpus_id,
+            explanation=clean_expl,
+        )
+
     detail_store[merged_key] = {
-        "pipipangayan": (pipipangayan or "").strip(),
-        "explanation": (explanation or "").strip(),
+        "pipipangayan": clean_pipi,
+        "explanation": clean_expl,
         "origin_type": origin_type,
         "root_combo": (root_combo or "").strip(),
         "loan_lang": "",
@@ -1143,6 +1381,7 @@ def register_phrase_with_details(
         "updated_at": datetime.datetime.now().isoformat(),
         "first_user": editor or "使用者",
         "first_date": now_d,
+        "corpus_id": corpus_id,
     }
     _save_word_details_store(detail_store)
 
@@ -1155,7 +1394,7 @@ def register_phrase_with_details(
         for alt_w in alt_tokens:
             if alt_w and alt_w != merged_key:
                 try:
-                    save_word_note(alt_w, (explanation or "").strip(), editor)
+                    save_word_note(alt_w, clean_expl, editor)
                 except Exception:
                     pass
 
@@ -1652,6 +1891,7 @@ def delete_feedback_item(feedback_id, current_username):
         load_user_typed_words.clear()
         load_all_raw_corpus.clear()
         find_bilingual_examples.clear()
+        cleanup_orphan_word_details()
         return True, "刪除成功！"
     except Exception as e:
         return False, f"刪除失敗：{e}"
@@ -1671,6 +1911,7 @@ def delete_private_record(item: dict, current_username: str) -> tuple[bool, str]
             pass
 
     load_personal_private_corpus.clear()
+    cleanup_orphan_word_details()
     return True, "已刪除私人紀錄！"
 
 
@@ -1710,6 +1951,7 @@ def update_existing_conversation(
             load_user_typed_words.clear()
             load_all_raw_corpus.clear()
             find_bilingual_examples.clear()
+            cleanup_orphan_word_details()
             return True, "已更新公開對話紀錄！"
         else:
             rows = _load_local_private_rows(username)
@@ -1738,6 +1980,7 @@ def update_existing_conversation(
                 except Exception:
                     pass
             load_personal_private_corpus.clear()
+            cleanup_orphan_word_details()
             return True, "已更新私人對話紀錄！"
 
     bg_info = {
@@ -1856,6 +2099,7 @@ def confirm_unlink_variant_dialog(target_word: str, current_word: str):
                 pass
             load_vote_data.clear()
             load_variant_stats.clear()
+            cleanup_orphan_word_details()
             st.success(f"已取消「{target_word}」與「{current_word}」的異體字關聯。")
             st.session_state.pop("unlink_variant_target", None)
             st.rerun()
@@ -1880,6 +2124,7 @@ def remove_variant_link(target_word: str, current_word: str, has_votes: bool):
             pass
         load_vote_data.clear()
         load_variant_stats.clear()
+        cleanup_orphan_word_details()
         st.toast(f"已從列表移除異體字「{target_word}」。", icon="🗑️")
         st.rerun()
     else:
@@ -2959,10 +3204,6 @@ def render_interactive_sentence(
                             all_variants_set.add(nw_key)
 
                 usage = {m: word_index.get(m, {}).get("count", 0) for m in all_variants_set}
-                corpus_sum = sum(word_index.get(m, {}).get("corpus", 0) for m in all_variants_set)
-                comm_sum = sum(word_index.get(m, {}).get("community", 0) for m in all_variants_set)
-                total_variant_usage = sum(usage.values())
-
                 votes_n = {m: vote_data["tally"].get(m, 0) for m in all_variants_set}
                 totals = {m: usage[m] + votes_n[m] for m in all_variants_set}
                 others_sorted = sorted([m for m in all_variants_set if m != clean_w], key=lambda m: (-totals[m], m))
@@ -2973,8 +3214,7 @@ def render_interactive_sentence(
                     is_red_ai_word = (level == "red") and bool(is_ai_generated)
                     detail_rec = get_word_detail_record(clean_w, is_ai_red_word=is_red_ai_word)
                     is_ai_word = is_red_ai_word or (detail_rec.get("first_user") == "AI 生成")
-    
-                    # 初次使用條目（不可編輯）
+
                     st.markdown(f"- **初次使用**：`{detail_rec['first_user']}`（使用日期：{detail_rec['first_date']}）＊不可編輯")
 
                     if p_info and current_user:
@@ -3061,39 +3301,39 @@ def render_interactive_sentence(
                                 key=f"lang_req_{key_prefix}_{idx}",
                             )
 
-                    col_s, col_c = st.columns(2)
-                    with col_s:
-                        if st.button("💾 儲存單字詳情", key=f"btn_save_detail_{key_prefix}_{idx}"):
-                            ok_d, msg_d = save_word_detail_record(
-                                key=clean_w,
-                                pipipangayan=inp_pipi,
-                                explanation=inp_expl,
-                                origin_type=sel_origin_type,
-                                root_combo=inp_root_combo,
-                                loan_lang=inp_loan_lang,
-                                editor=current_user,
-                                is_ai_word=is_ai_word,
-                            )
-                            if ok_d:
-                                if inp_expl.strip():
-                                    try:
-                                        save_word_note(
-                                            clean_w,
-                                            inp_expl.strip(),
-                                            current_user,
-                                            tag=LOANWORD_TAG if sel_origin_type == "音譯" else None,
-                                        )
-                                    except Exception:
-                                        pass
+                        col_s, col_c = st.columns(2)
+                        with col_s:
+                            if st.button("💾 儲存單字詳情", key=f"btn_save_detail_{key_prefix}_{idx}"):
+                                ok_d, msg_d = save_word_detail_record(
+                                    key=clean_w,
+                                    pipipangayan=inp_pipi,
+                                    explanation=inp_expl,
+                                    origin_type=sel_origin_type,
+                                    root_combo=inp_root_combo,
+                                    loan_lang=inp_loan_lang,
+                                    editor=current_user,
+                                    is_ai_word=is_ai_word,
+                                )
+                                if ok_d:
+                                    if inp_expl.strip():
+                                        try:
+                                            save_word_note(
+                                                clean_w,
+                                                inp_expl.strip(),
+                                                current_user,
+                                                tag=LOANWORD_TAG if sel_origin_type == "音譯" else None,
+                                            )
+                                        except Exception:
+                                            pass
+                                    st.session_state[edit_mode_key] = False
+                                    st.success(msg_d)
+                                    st.rerun()
+                                else:
+                                    st.error(msg_d)
+                        with col_c:
+                            if st.button("取消", key=f"btn_cancel_edit_{key_prefix}_{idx}"):
                                 st.session_state[edit_mode_key] = False
-                                st.success(msg_d)
                                 st.rerun()
-                            else:
-                                st.error(msg_d)
-                    with col_c:
-                        if st.button("取消", key=f"btn_cancel_edit_{key_prefix}_{idx}"):
-                            st.session_state[edit_mode_key] = False
-                            st.rerun()
 
                     st.divider()
                     st.markdown("**4. 例句（雙語）**")
@@ -3897,6 +4137,7 @@ elif main_menu == "manita so tao a miAI / 看別人用AI":
             find_bilingual_examples.clear()
             load_personal_private_corpus.clear()
             load_sentence_reactions.clear()
+            cleanup_orphan_word_details()
             st.rerun()
 
     try:
